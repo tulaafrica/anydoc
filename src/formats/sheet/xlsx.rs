@@ -261,6 +261,36 @@ pub(super) struct SheetContent {
     pub(super) hidden_cols: Vec<(u32, u32)>,
     /// Inclusive zero-based merge regions (r1, c1, r2, c2), area > 1.
     pub(super) merges: Vec<(u32, u32, u32, u32)>,
+    /// TULA FORK: authored column widths, when the container declares them
+    /// (xlsx `cols`/`sheetFormatPr`); `None` leaves the table without widths.
+    pub(super) col_widths: Option<ColWidths>,
+}
+
+/// TULA FORK: a sheet's column widths in Excel's character units.
+#[derive(Default)]
+pub(super) struct ColWidths {
+    /// `sheetFormatPr/@defaultColWidth`, else Excel's 64 px default.
+    pub(super) default: Option<f64>,
+    /// Inclusive zero-based `(min, max, width)` from `cols/col`.
+    pub(super) ranges: Vec<(u32, u32, f64)>,
+}
+
+impl ColWidths {
+    /// Column `c`'s width in pixels at 100% (Calibri 11: 7 px per character
+    /// unit; a stored width already includes the cell padding).
+    pub(super) fn px(&self, c: u32) -> u32 {
+        let w = self
+            .ranges
+            .iter()
+            .rev()
+            .find(|&&(lo, hi, _)| lo <= c && c <= hi)
+            .map(|&(_, _, w)| w)
+            .or(self.default);
+        match w {
+            Some(w) if w.is_finite() && w > 0.0 => ((w * 7.0).round() as u32).clamp(1, 2048),
+            _ => 64,
+        }
+    }
 }
 
 fn read_sheet(
@@ -270,23 +300,36 @@ fn read_sheet(
     date1904: bool,
 ) -> SheetContent {
     let mut out = SheetContent::default();
+    let mut widths = ColWidths {
+        default: worksheet
+            .find(ns::SML, "sheetFormatPr")
+            .and_then(|f| f.attr_unqualified("defaultColWidth"))
+            .and_then(|v| v.parse::<f64>().ok()),
+        ranges: Vec::new(),
+    };
     for cols in worksheet.find_all(ns::SML, "cols") {
         for col in cols.find_all(ns::SML, "col") {
-            if !col.attr_unqualified("hidden").is_some_and(bool_attr) {
-                continue;
-            }
             let bound = |name| {
                 col.attr_unqualified(name)
                     .and_then(|v| v.parse::<u32>().ok())
                     .and_then(|v| v.checked_sub(1))
             };
-            if let (Some(min), Some(max)) = (bound("min"), bound("max"))
-                && min <= max
+            let (Some(min), Some(max)) = (bound("min"), bound("max")) else { continue };
+            if min > max {
+                continue;
+            }
+            let max = max.min(MAX_COLS - 1);
+            if col.attr_unqualified("hidden").is_some_and(bool_attr) {
+                out.hidden_cols.push((min, max));
+            } else if let Some(w) =
+                col.attr_unqualified("width").and_then(|v| v.parse::<f64>().ok())
+                && widths.ranges.len() < 4096
             {
-                out.hidden_cols.push((min, max.min(MAX_COLS - 1)));
+                widths.ranges.push((min, max, w));
             }
         }
     }
+    out.col_widths = Some(widths);
     let mut next_row: u32 = 0;
     for row in worksheet.find_all(ns::SML, "sheetData").flat_map(|sd| sd.find_all(ns::SML, "row")) {
         let r = row
@@ -550,6 +593,11 @@ pub(super) fn build_table(
         return Ok(None);
     }
     table.header_rows = resolve_header_rows(&table, 0);
+    // TULA FORK: Excel's widths for the surviving columns, in twips (the
+    // model's width unit: px * 15).
+    if let Some(widths) = &sheet.col_widths {
+        table.column_widths = Some(col_map.iter().map(|&c| widths.px(c) * 15).collect());
+    }
     Ok(Some(table))
 }
 
@@ -971,6 +1019,19 @@ mod tests {
         let doc = parse(&wb.build()).unwrap();
         assert_eq!(doc.blocks.len(), 1, "hidden sheet must add no heading and no table");
         assert_eq!(texts(first_table(&doc)), vec![vec!["a", "c"], vec!["d", ""]]);
+    }
+
+    #[test]
+    fn column_widths_follow_the_visible_columns_in_twips() {
+        // A 9.140625-unit column is Excel's 64 px; B is hidden and drops out;
+        // D has no entry and takes the sheet default (10 units = 70 px).
+        let wb = one_sheet(
+            r#"<sheetFormatPr defaultColWidth="10"/><cols><col min="1" max="1" width="9.140625" customWidth="1"/><col min="2" max="2" hidden="1" width="30"/><col min="3" max="3" width="40.7109375"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>c</t></is></c><c r="D1" t="inlineStr"><is><t>d</t></is></c></row></sheetData>"#,
+        );
+        let doc = parse(&wb.build()).unwrap();
+        let px: Vec<u32> =
+            first_table(&doc).column_widths.clone().unwrap().iter().map(|t| t / 15).collect();
+        assert_eq!(px, vec![64, 285, 70]);
     }
 
     #[test]
