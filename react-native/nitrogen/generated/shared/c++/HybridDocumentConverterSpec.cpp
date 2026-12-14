@@ -15,6 +15,7 @@ namespace margelo::nitro::tula::anydoc {
     // load custom methods/properties
     registerHybrids(this, [](Prototype& prototype) {
       prototype.registerHybridMethod("convert", &HybridDocumentConverterSpec::convert);
+      prototype.registerHybridMethod("convertAs", &HybridDocumentConverterSpec::convertAs);
     });
   }
 

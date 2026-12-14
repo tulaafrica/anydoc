@@ -47,6 +47,7 @@ function getConverter(): DocumentConverter {
  */
 export async function convertDocumentToIr(
   bytes: ArrayBuffer | Uint8Array,
+  options?: ConvertOptions,
 ): Promise<ConvertResult> {
   const input =
     bytes instanceof Uint8Array
@@ -55,8 +56,28 @@ export async function convertDocumentToIr(
         : bytes.slice().buffer
       : bytes
 
-  const output = await getConverter().convert(input)
+  const extension = extensionOf(options?.fileName)
+  const output = extension
+    ? await getConverter().convertAs(input, extension)
+    : await getConverter().convert(input)
   return parseResult(output)
+}
+
+export interface ConvertOptions {
+  /**
+   * The file's name (or just its extension). Only consulted for formats
+   * with no content signature - CSV - which cannot be recognised from the
+   * bytes alone. Every other format is still detected from its content, so
+   * a misnamed file converts as what it really is.
+   */
+  fileName?: string
+}
+
+function extensionOf(fileName: string | undefined): string | null {
+  if (!fileName) return null
+  const dot = fileName.lastIndexOf('.')
+  const ext = dot >= 0 ? fileName.slice(dot + 1) : fileName
+  return ext.length > 0 && ext.length <= 8 ? ext : null
 }
 
 /**
