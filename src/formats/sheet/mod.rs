@@ -113,6 +113,21 @@ fn format_duration_days(days: f64) -> String {
 /// Decode an RK value, the packed number both binary containers use. Bit 0
 /// asks for a hundredth of the result; bit 1 selects an integer over the
 /// high 30 bits of a double.
+/// A chart's cached number rendered through its `formatCode`, the way Excel
+/// labels the point. `None` for an unsupported or date code: the caller keeps
+/// the cached text rather than guess.
+pub(crate) fn format_chart_number(code: &str, v: f64) -> Option<String> {
+    let fmt = numfmt::NumberFormat::parse(code)?;
+    match fmt.format_number(v) {
+        numfmt::Rendered::DateTime(_) => None,
+        _ => Some(
+            xlsx::render_number(&xlsx::CellFormat::Fmt(std::rc::Rc::new(fmt)), v, false)
+                .trim()
+                .to_string(),
+        ),
+    }
+}
+
 pub(super) fn rk_number(rk: u32) -> f64 {
     let value = if rk & 0x02 != 0 {
         f64::from((rk as i32) >> 2)
