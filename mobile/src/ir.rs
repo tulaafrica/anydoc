@@ -15,7 +15,9 @@ use anydoc::model::{
 pub struct IrAsset<'a> {
     pub asset_ref: String,
     pub content_type: &'a str,
-    pub bytes: &'a [u8],
+    /// Borrowed from the document, or owned when the emitter re-encoded it (a
+    /// metafile's bitmap as PNG - see metafile.rs).
+    pub bytes: std::borrow::Cow<'a, [u8]>,
 }
 
 pub struct IrOutput<'a> {
@@ -41,8 +43,9 @@ fn extension_for(media_type: &str) -> &'static str {
         "image/bmp" => "bmp",
         "image/tiff" => "tif",
         "image/webp" => "webp",
-        "image/x-emf" => "emf",
-        "image/x-wmf" => "wmf",
+        "image/emf" | "image/x-emf" => "emf",
+        "image/wmf" | "image/x-wmf" => "wmf",
+        "image/svg+xml" => "svg",
         _ => "bin",
     }
 }
@@ -205,6 +208,9 @@ struct Emitter<'a> {
     /// Assets actually referenced by an emitted image block, in first-use
     /// order. (asset index in doc.assets, assetRef)
     used: Vec<(usize, String)>,
+    /// Metafile assets, by asset index: the PNG its bitmap became, or `None`
+    /// for a vector drawing no phone can render (its bytes are not sent).
+    rasters: std::collections::HashMap<usize, Option<Vec<u8>>>,
     /// Comment ranges open at the current point of the walk, in opening
     /// order. Document-wide: a range may open in one paragraph and close in
     /// another, or in a table cell.
@@ -227,7 +233,15 @@ impl<'a> Emitter<'a> {
             return Some(r.clone());
         }
         let asset = self.doc.assets.get(id)?;
-        let r = format!("image{id}.{}", extension_for(&asset.media_type));
+        let mut extension = extension_for(&asset.media_type);
+        if crate::metafile::is_metafile(&asset.media_type) {
+            let png = crate::metafile::raster_png(&asset.media_type, &asset.bytes);
+            if png.is_some() {
+                extension = "png";
+            }
+            self.rasters.insert(id, png);
+        }
+        let r = format!("image{id}.{extension}");
         self.used.push((id, r.clone()));
         Some(r)
     }
@@ -1427,6 +1441,7 @@ pub fn document_to_ir<'a>(doc: &'a Document, source_type: &str) -> IrOutput<'a> 
     let mut emitter = Emitter {
         doc,
         used: Vec::new(),
+        rasters: std::collections::HashMap::new(),
         open_comments: Vec::new(),
         had_range: std::collections::HashSet::new(),
         pending_comment_ids: Vec::new(),
@@ -1487,22 +1502,25 @@ pub fn document_to_ir<'a>(doc: &'a Document, source_type: &str) -> IrOutput<'a> 
 
     let mut assets = Vec::new();
     let mut offset = 0usize;
-    for (i, (id, asset_ref)) in emitter.used.iter().enumerate() {
+    let mut rasters = std::mem::take(&mut emitter.rasters);
+    for (id, asset_ref) in &emitter.used {
         let asset = &doc.assets[*id];
-        if i > 0 {
+        let (content_type, bytes): (&str, std::borrow::Cow<'_, [u8]>) = match rasters.remove(id) {
+            Some(Some(png)) => ("image/png", png.into()),
+            // A vector metafile: no bytes, so the app shows its placeholder.
+            Some(None) => continue,
+            None => (&asset.media_type, asset.bytes.as_slice().into()),
+        };
+        if !assets.is_empty() {
             json.push(',');
         }
         json.push('{');
         str_field(&mut json, "assetRef", asset_ref);
         json.push(',');
-        str_field(&mut json, "contentType", &asset.media_type);
-        json.push_str(&format!(",\"offset\":{offset},\"length\":{}}}", asset.bytes.len()));
-        offset += asset.bytes.len();
-        assets.push(IrAsset {
-            asset_ref: asset_ref.clone(),
-            content_type: &asset.media_type,
-            bytes: &asset.bytes,
-        });
+        str_field(&mut json, "contentType", content_type);
+        json.push_str(&format!(",\"offset\":{offset},\"length\":{}}}", bytes.len()));
+        offset += bytes.len();
+        assets.push(IrAsset { asset_ref: asset_ref.clone(), content_type, bytes });
     }
     json.push_str("]}");
 

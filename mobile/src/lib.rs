@@ -17,6 +17,7 @@
 //! trailing blob, so the JS side slices ArrayBuffers without copying.
 
 mod ir;
+mod metafile;
 
 // Conversion is allocation-bound: the XML tree allocates per element and per
 // attribute, and on low-end Android the system allocator takes a lock on every
@@ -104,7 +105,7 @@ fn convert_inner(bytes: &[u8]) -> (String, Vec<u8>) {
             let output = ir::document_to_ir(&doc, source_type);
             let mut blob = Vec::new();
             for asset in &output.assets {
-                blob.extend_from_slice(asset.bytes);
+                blob.extend_from_slice(&asset.bytes);
             }
             (output.json, blob)
         }
@@ -249,6 +250,56 @@ mod tests {
         assert!(
             blob.windows(3).any(|w| w == [0xFF, 0xD8, 0xFF]),
             "the JPEG bytes ship in the blob"
+        );
+    }
+
+    #[test]
+    fn metafile_pictures_ship_as_png_or_not_at_all() {
+        use crate::metafile::tests::{dib24, wmf};
+        use anydoc::model::{Asset, AssetId, Block, Document, ImageSource, Inline};
+        let asset = |id: usize, bytes: Vec<u8>| Asset {
+            id: AssetId(id),
+            media_type: "image/wmf".to_string(),
+            origin_part: format!("word/media/image{id}.wmf"),
+            bytes,
+        };
+        let picture = |id: usize| {
+            Block::Paragraph(vec![Inline::Image {
+                alt: String::new(),
+                source: ImageSource::Asset(AssetId(id)),
+            }])
+        };
+        let doc = Document {
+            // A photo wrapped in a WMF, then a "drawing" whose only bitmap is a small icon.
+            assets: vec![
+                asset(0, wmf((3, 4), (3, 4), &dib24(3, 4))),
+                asset(1, wmf((100, 100), (3, 4), &dib24(3, 4))),
+            ],
+            blocks: vec![picture(0), picture(1)],
+            ..Default::default()
+        };
+        let out = crate::ir::document_to_ir(&doc, "docx");
+        assert!(
+            out.json.contains("{\"type\":\"image\",\"assetRef\":\"image0.png\""),
+            "{}",
+            out.json
+        );
+        assert!(
+            out.json.contains("{\"type\":\"image\",\"assetRef\":\"image1.wmf\""),
+            "{}",
+            out.json
+        );
+        // Only the PNG ships: the vector drawing's bytes would only fail to decode in the app.
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].content_type, "image/png");
+        assert!(out.assets[0].bytes.starts_with(b"\x89PNG"));
+        assert!(
+            out.json.ends_with(&format!(
+                "\"assets\":[{{\"assetRef\":\"image0.png\",\"contentType\":\"image/png\",\"offset\":0,\"length\":{}}}]}}",
+                out.assets[0].bytes.len()
+            )),
+            "{}",
+            out.json
         );
     }
 
