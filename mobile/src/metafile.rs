@@ -36,8 +36,7 @@ pub fn is_metafile(media_type: &str) -> bool {
 pub fn raster_png(media_type: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let (info, bits) =
         if media_type.ends_with("wmf") { wmf_bitmap(bytes)? } else { emf_bitmap(bytes)? };
-    let image = decode_dib(info, bits)?;
-    Some(encode_png(&downscale(image, MAX_EDGE)))
+    Some(encode_png(&rasterize(&DibRows::new(info, bits)?, MAX_EDGE)))
 }
 
 // ------------------------------------------------------------- readers ----
@@ -143,6 +142,9 @@ fn wmf_bitmap(d: &[u8]) -> Option<(&[u8], &[u8])> {
     split_packed_dib(dib)
 }
 
+/// An EMF bitmap record: its bounds, BITMAPINFO, pixels and pixel count.
+type EmfCandidate<'d> = ((f64, f64), &'d [u8], &'d [u8], u64);
+
 /// The biggest bitmap in an EMF whose bounds cover the picture's bounds.
 fn emf_bitmap(d: &[u8]) -> Option<(&[u8], &[u8])> {
     if u32_at(d, 0)? != 1 || d.get(40..44)? != b" EMF" {
@@ -155,7 +157,7 @@ fn emf_bitmap(d: &[u8]) -> Option<(&[u8], &[u8])> {
     };
     let frame = rect(8);
     let mut at = u32_at(d, 4)? as usize;
-    let mut best: Option<((f64, f64), &[u8], &[u8], u64)> = None;
+    let mut best: Option<EmfCandidate> = None;
     while at + 8 <= d.len() {
         let kind = u32_at(d, at)?;
         let size = u32_at(d, at + 4)? as usize;
@@ -280,111 +282,118 @@ pub(crate) struct Rgb {
     pub data: Vec<u8>,
 }
 
-fn decode_dib(info: &[u8], bits: &[u8]) -> Option<Rgb> {
-    let h = dib_header(info)?;
-    if h.compression == 3 {
-        let masks = (u32_at(info, 40)?, u32_at(info, 44)?, u32_at(info, 48)?);
-        if masks != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
+/// A DIB's pixels, read one top-down RGB row at a time.
+struct DibRows<'a> {
+    width: usize,
+    rows: usize,
+    bottom_up: bool,
+    bit_count: u16,
+    stride: usize,
+    palette: Vec<[u8; 3]>,
+    bits: &'a [u8],
+}
+
+impl<'a> DibRows<'a> {
+    fn new(info: &[u8], bits: &'a [u8]) -> Option<Self> {
+        let h = dib_header(info)?;
+        if h.compression == 3 {
+            let masks = (u32_at(info, 40)?, u32_at(info, 44)?, u32_at(info, 48)?);
+            if masks != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
+                return None;
+            }
+        }
+        let palette_at = h.header_len + h.masks_len;
+        let palette: Vec<[u8; 3]> = (0..h.palette_entries)
+            .map(|i| {
+                let p = palette_at + i * h.palette_entry_len;
+                info.get(p..p + 3).map(|c| [c[2], c[1], c[0]])
+            })
+            .collect::<Option<_>>()?;
+        let width = h.width as usize;
+        let rows = h.height.unsigned_abs() as usize;
+        let stride = (width * h.bit_count as usize).div_ceil(32) * 4;
+        if bits.len() < stride.checked_mul(rows)? {
             return None;
         }
-    }
-    let palette_at = h.header_len + h.masks_len;
-    let palette: Vec<[u8; 3]> = (0..h.palette_entries)
-        .map(|i| {
-            let p = palette_at + i * h.palette_entry_len;
-            info.get(p..p + 3).map(|c| [c[2], c[1], c[0]])
+        Some(DibRows {
+            width,
+            rows,
+            bottom_up: h.height > 0,
+            bit_count: h.bit_count,
+            stride,
+            palette,
+            bits,
         })
-        .collect::<Option<_>>()?;
-
-    let width = h.width as usize;
-    let rows = h.height.unsigned_abs() as usize;
-    let stride = (width * h.bit_count as usize).div_ceil(32) * 4;
-    if bits.len() < stride.checked_mul(rows)? {
-        return None;
     }
-    let mut data = vec![0u8; width * rows * 3];
-    for y in 0..rows {
-        // Bottom-up unless the height is negative.
-        let src_row = if h.height > 0 { rows - 1 - y } else { y };
-        let src = &bits[src_row * stride..src_row * stride + stride];
-        let out = &mut data[y * width * 3..(y + 1) * width * 3];
-        match h.bit_count {
+
+    /// Row `y` (0 = top) as RGB into `out` (`width * 3` bytes).
+    fn row(&self, y: usize, out: &mut [u8]) {
+        let src_row = if self.bottom_up { self.rows - 1 - y } else { y };
+        let src = &self.bits[src_row * self.stride..(src_row + 1) * self.stride];
+        match self.bit_count {
             24 => {
-                for x in 0..width {
-                    out[x * 3] = src[x * 3 + 2];
-                    out[x * 3 + 1] = src[x * 3 + 1];
-                    out[x * 3 + 2] = src[x * 3];
+                for (o, s) in out.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                    o.copy_from_slice(&[s[2], s[1], s[0]]);
                 }
             }
             32 => {
-                for x in 0..width {
-                    out[x * 3] = src[x * 4 + 2];
-                    out[x * 3 + 1] = src[x * 4 + 1];
-                    out[x * 3 + 2] = src[x * 4];
+                for (o, s) in out.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                    o.copy_from_slice(&[s[2], s[1], s[0]]);
                 }
             }
             bpp => {
                 let bpp = bpp as usize;
                 let per_byte = 8 / bpp;
                 let mask = (1u8 << bpp) - 1;
-                for x in 0..width {
-                    let byte = src[x / per_byte];
+                for (x, o) in out.chunks_exact_mut(3).enumerate() {
                     let shift = 8 - bpp * (x % per_byte + 1);
-                    let index = ((byte >> shift) & mask) as usize;
-                    let c = palette.get(index).copied().unwrap_or([0, 0, 0]);
-                    out[x * 3..x * 3 + 3].copy_from_slice(&c);
+                    let index = ((src[x / per_byte] >> shift) & mask) as usize;
+                    o.copy_from_slice(&self.palette.get(index).copied().unwrap_or([0, 0, 0]));
                 }
             }
         }
     }
-    Some(Rgb { width: h.width, height: rows as u32, data })
 }
 
-// --------------------------------------------------------------- output ----
-
-/// Box-average down by a whole factor until the long edge fits `max_edge`.
-pub(crate) fn downscale(image: Rgb, max_edge: u32) -> Rgb {
-    let long = image.width.max(image.height);
-    if long <= max_edge {
-        return image;
-    }
-    let k = long.div_ceil(max_edge) as usize;
-    let (w, h) = (image.width as usize, image.height as usize);
+/// The DIB as RGB, box-averaged down by a whole factor until its long edge
+/// fits `max_edge`. One pass, one source row at a time: the full-size image
+/// (8.6 MB for a 1735x1648 photo) is never held.
+fn rasterize(dib: &DibRows, max_edge: u32) -> Rgb {
+    let (w, h) = (dib.width, dib.rows);
+    let k = (w.max(h) as u32).div_ceil(max_edge).max(1) as usize;
     let (nw, nh) = (w.div_ceil(k), h.div_ceil(k));
     let mut data = vec![0u8; nw * nh * 3];
+    let mut row = vec![0u8; w * 3];
+    if k == 1 {
+        for y in 0..h {
+            dib.row(y, &mut data[y * w * 3..(y + 1) * w * 3]);
+        }
+        return Rgb { width: w as u32, height: h as u32, data };
+    }
+    let mut acc = vec![0u32; nw * 3];
     for oy in 0..nh {
+        acc.fill(0);
         let ys = oy * k..((oy + 1) * k).min(h);
-        for ox in 0..nw {
-            let xs = ox * k..((ox + 1) * k).min(w);
-            let mut sum = [0u32; 3];
-            for y in ys.clone() {
-                for x in xs.clone() {
-                    let p = (y * w + x) * 3;
-                    sum[0] += image.data[p] as u32;
-                    sum[1] += image.data[p + 1] as u32;
-                    sum[2] += image.data[p + 2] as u32;
+        let rows_in = ys.len();
+        for y in ys {
+            dib.row(y, &mut row);
+            for (a, block) in acc.chunks_exact_mut(3).zip(row.chunks(k * 3)) {
+                for px in block.chunks_exact(3) {
+                    a[0] += px[0] as u32;
+                    a[1] += px[1] as u32;
+                    a[2] += px[2] as u32;
                 }
             }
-            let n = (ys.len() * xs.len()) as u32;
-            let o = (oy * nw + ox) * 3;
+        }
+        let out = &mut data[oy * nw * 3..(oy + 1) * nw * 3];
+        for (ox, (o, a)) in out.chunks_exact_mut(3).zip(acc.chunks_exact(3)).enumerate() {
+            let n = (rows_in * k.min(w - ox * k)) as u32;
             for c in 0..3 {
-                data[o + c] = ((sum[c] + n / 2) / n) as u8;
+                o[c] = ((a[c] + n / 2) / n) as u8;
             }
         }
     }
     Rgb { width: nw as u32, height: nh as u32, data }
-}
-
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = a as i16 + b as i16 - c as i16;
-    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -397,25 +406,26 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
-/// An 8-bit RGB PNG, every row Paeth-filtered (the best single filter for
-/// photographic content, which is what metafile bitmaps usually are).
+/// PNG row filter: 2 = Up.
+const PNG_FILTER: u8 = 2;
+
+/// An 8-bit RGB PNG.
 pub(crate) fn encode_png(image: &Rgb) -> Vec<u8> {
     let stride = image.width as usize * 3;
     let mut filtered = Vec::with_capacity((stride + 1) * image.height as usize);
-    let zero = vec![0u8; stride];
     for y in 0..image.height as usize {
         let row = &image.data[y * stride..(y + 1) * stride];
-        let prev = if y == 0 { &zero[..] } else { &image.data[(y - 1) * stride..y * stride] };
-        filtered.push(4);
-        for i in 0..stride {
-            let a = if i >= 3 { row[i - 3] } else { 0 };
-            let c = if i >= 3 { prev[i - 3] } else { 0 };
-            filtered.push(row[i].wrapping_sub(paeth(a, prev[i], c)));
+        filtered.push(PNG_FILTER);
+        if y == 0 {
+            filtered.extend_from_slice(row);
+        } else {
+            let prev = &image.data[(y - 1) * stride..y * stride];
+            filtered.extend(row.iter().zip(prev).map(|(r, p)| r.wrapping_sub(*p)));
         }
     }
     let mut z = flate2::write::ZlibEncoder::new(
         Vec::with_capacity(filtered.len() / 2),
-        flate2::Compression::new(6),
+        flate2::Compression::new(3),
     );
     z.write_all(&filtered).expect("writing to a Vec cannot fail");
     let idat = z.finish().expect("writing to a Vec cannot fail");
@@ -496,16 +506,35 @@ pub(crate) mod tests {
         assert_eq!(&png[37..41], b"IDAT");
         let mut raw = Vec::new();
         flate2::read::ZlibDecoder::new(&png[41..41 + len]).read_to_end(&mut raw).unwrap();
-        // Undo the Paeth filter.
+        // Undo the row filters (None, Sub, Up, Average, Paeth).
         let stride = w as usize * 3;
         let mut out = vec![0u8; stride * h as usize];
         for y in 0..h as usize {
-            assert_eq!(raw[y * (stride + 1)], 4);
+            let filter = raw[y * (stride + 1)];
             for i in 0..stride {
                 let a = if i >= 3 { out[y * stride + i - 3] } else { 0 };
                 let b = if y > 0 { out[(y - 1) * stride + i] } else { 0 };
                 let c = if y > 0 && i >= 3 { out[(y - 1) * stride + i - 3] } else { 0 };
-                out[y * stride + i] = raw[y * (stride + 1) + 1 + i].wrapping_add(paeth(a, b, c));
+                let predictor = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((a as u16 + b as u16) / 2) as u8,
+                    4 => {
+                        let p = a as i16 + b as i16 - c as i16;
+                        let (pa, pb, pc) =
+                            ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
+                        if pa <= pb && pa <= pc {
+                            a
+                        } else if pb <= pc {
+                            b
+                        } else {
+                            c
+                        }
+                    }
+                    f => panic!("bad filter {f}"),
+                };
+                out[y * stride + i] = raw[y * (stride + 1) + 1 + i].wrapping_add(predictor);
             }
         }
         (w, h, out)
@@ -528,11 +557,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn big_bitmaps_are_scaled_to_the_long_edge_cap() {
-        let image = Rgb { width: 3300, height: 1000, data: vec![7; 3300 * 1000 * 3] };
-        let small = downscale(image, MAX_EDGE);
-        assert_eq!((small.width, small.height), (1100, 334));
-        assert!(small.data.iter().all(|&v| v == 7));
+    fn big_bitmaps_are_box_averaged_to_the_long_edge_cap() {
+        // 9x4 capped at 4: factor 3, so 3x2 out; each output pixel averages a
+        // 3x3 block (the last row of blocks has only one source row).
+        let dib = dib24(9, 4);
+        let (info, bits) = split_packed_dib(&dib).unwrap();
+        let small = rasterize(&DibRows::new(info, bits).unwrap(), 4);
+        assert_eq!((small.width, small.height), (3, 2));
+        // Top-left block: R = x*40 over x 0..3 -> 40; G = y*40 over y 0..3 -> 40.
+        assert_eq!(&small.data[..3], &[40, 40, 200]);
+        // Bottom-right block: x 6..9 -> R 280 wraps per byte (6*40=240, 7*40=24, 8*40=64).
+        let r = ((240u32 + 24 + 64) as f64 / 3.0).round() as u8;
+        assert_eq!(&small.data[small.data.len() - 3..], &[r, 120, 200]);
+        // A small picture is left alone.
+        let full = rasterize(&DibRows::new(info, bits).unwrap(), MAX_EDGE);
+        assert_eq!((full.width, full.height), (9, 4));
     }
 
     #[test]
