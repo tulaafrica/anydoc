@@ -4,10 +4,11 @@
 //! and merge regions are remapped onto the surviving grid.
 
 use super::controls::{Checkboxes, cell_inlines, read_vml_checkboxes};
+use super::look::{CellLook, Colors, read_looks};
 use super::numfmt::{DateParts, NumberFormat, Rendered, builtin_code};
 use super::{format_duration_days, format_float, format_time_of_day};
 use crate::error::ConvertError;
-use crate::model::{Block, Cell, Document, GridBuilder, Inline, Table, TableKind};
+use crate::model::{Block, Cell, Document, GridBuilder, Inline, Style, Table, TableKind};
 use crate::package::limits;
 use crate::package::relationships::{Relationships, read_rels, rel_type, rels_part_for};
 use crate::package::xml::{Element, ns};
@@ -43,8 +44,11 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
             Some(root) => shared_strings(&root),
             None => Vec::new(),
         };
-    let styles =
-        Styles::read(sibling_part(pkg, &wb_rels, wb_part, rel_type::STYLES, "styles.xml")?);
+    let theme = sibling_part(pkg, &wb_rels, wb_part, rel_type::THEME, "theme/theme1.xml")?;
+    let styles = Styles::read(
+        sibling_part(pkg, &wb_rels, wb_part, rel_type::STYLES, "styles.xml")?,
+        theme.as_ref(),
+    );
 
     // Visible sheets in workbook order; hidden and veryHidden sheets are
     // omitted entirely, heading included.
@@ -182,13 +186,16 @@ pub(super) enum CellFormat {
 /// list, each entry's numFmtId resolved to a parsed format.
 struct Styles {
     xfs: Vec<CellFormat>,
+    /// TULA FORK: each `cellXfs` entry's fill and font.
+    looks: Vec<CellLook>,
 }
 
 impl Styles {
-    fn read(root: Option<Element>) -> Styles {
+    fn read(root: Option<Element>, theme: Option<&Element>) -> Styles {
         let Some(root) = root else {
-            return Styles { xfs: Vec::new() };
+            return Styles { xfs: Vec::new(), looks: Vec::new() };
         };
+        let looks = read_looks(Some(&root), &Colors::new(theme, Some(&root)));
         let mut custom: HashMap<u32, &str> = HashMap::new();
         for fmts in root.descendants(ns::SML, "numFmts") {
             for nf in fmts.find_all(ns::SML, "numFmt") {
@@ -215,7 +222,13 @@ impl Styles {
                     .collect()
             })
             .unwrap_or_default();
-        Styles { xfs }
+        Styles { xfs, looks }
+    }
+
+    /// TULA FORK: the look for a cell's `s` attribute.
+    fn look_for(&self, s: Option<&str>) -> CellLook {
+        let i = s.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        self.looks.get(i).copied().unwrap_or_default()
     }
 
     /// The format for a cell's `s` attribute, an index into `cellXfs`
@@ -264,6 +277,9 @@ pub(super) struct SheetContent {
     /// TULA FORK: authored column widths, when the container declares them
     /// (xlsx `cols`/`sheetFormatPr`); `None` leaves the table without widths.
     pub(super) col_widths: Option<ColWidths>,
+    /// TULA FORK: fills and fonts of cells that are not plain, empty cells
+    /// included (a filled band with no values is still drawn).
+    pub(super) looks: HashMap<(u32, u32), CellLook>,
 }
 
 /// TULA FORK: a sheet's column widths in Excel's character units.
@@ -360,6 +376,10 @@ fn read_sheet(
             let text = cell_text(c, shared, styles, date1904);
             if !text.is_empty() {
                 out.cells.insert((cr, cc), text);
+            }
+            let look = styles.look_for(c.attr_unqualified("s"));
+            if !look.is_plain() {
+                out.looks.insert((cr, cc), look);
             }
         }
     }
@@ -474,7 +494,11 @@ pub(super) fn build_table(
         }
     }
     for (at, text) in sheet.cells.drain() {
-        cells.insert(at, vec![Inline::plain(text)]);
+        let inline = match sheet.looks.get(&at) {
+            Some(look) if look.styles_text() => Inline::Text { text, style: text_style(look) },
+            _ => Inline::plain(text),
+        };
+        cells.insert(at, vec![inline]);
     }
     // A merge with no surviving row or column disappears with its content.
     // One whose origin is hidden keeps its content at the first surviving
@@ -489,6 +513,9 @@ pub(super) fn build_table(
             && let Some(text) = cells.remove(&(r1, c1))
         {
             cells.insert((vr, vc), text);
+            if let Some(look) = sheet.looks.remove(&(r1, c1)) {
+                sheet.looks.insert((vr, vc), look);
+            }
         }
         true
     });
@@ -579,12 +606,12 @@ pub(super) fn build_table(
                 Some(inlines) => Cell::from_inlines(inlines),
                 None => Cell::default(),
             };
-            match origins.get(&(ri, ci)) {
-                Some(&(col_span, row_span)) => {
-                    builder.place(Cell::spanning(cell.blocks, col_span, row_span))?
-                }
-                None => builder.place(cell)?,
-            }
+            let mut cell = match origins.get(&(ri, ci)) {
+                Some(&(col_span, row_span)) => Cell::spanning(cell.blocks, col_span, row_span),
+                None => cell,
+            };
+            cell.background = sheet.looks.get(&(row, col)).and_then(|l| l.fill);
+            builder.place(cell)?;
         }
     }
     // A spreadsheet marks no header row, so the shape of the data decides.
@@ -599,6 +626,18 @@ pub(super) fn build_table(
         table.column_widths = Some(col_map.iter().map(|&c| widths.px(c) * 15).collect());
     }
     Ok(Some(table))
+}
+
+/// TULA FORK: a cell font as a run style.
+fn text_style(look: &CellLook) -> Style {
+    Style {
+        bold: look.bold,
+        italic: look.italic,
+        underline: look.underline,
+        strike: look.strike,
+        color: look.color,
+        ..Style::default()
+    }
 }
 
 /// Flatten inclusive ranges into a sorted, deduplicated coordinate list.
@@ -889,6 +928,60 @@ mod tests {
 
     fn covered_count(table: &Table) -> usize {
         table.grid.iter().flatten().filter(|s| matches!(s, CellSlot::Covered { .. })).count()
+    }
+
+    /// The cell at (row, col): its fill and its first run's style.
+    fn look_at(table: &Table, r: usize, c: usize) -> (Option<[u8; 3]>, Option<Style>) {
+        match &table.grid[r][c] {
+            CellSlot::Origin(cell) => (
+                cell.background,
+                cell.blocks.iter().find_map(|b| match b {
+                    Block::Paragraph(i) => i.iter().find_map(|x| match x {
+                        Inline::Text { style, .. } => Some(*style),
+                        _ => None,
+                    }),
+                    _ => None,
+                }),
+            ),
+            CellSlot::Covered { .. } => panic!("covered"),
+        }
+    }
+
+    #[test]
+    fn cell_fills_and_fonts_carry_into_the_table() {
+        let styles = r#"<fonts count="3"><font><color theme="1"/></font><font><b/><color rgb="FF002060"/></font><font><i/><u/><color indexed="10"/></font></fonts><fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor theme="4" tint="0.79998168889431442"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill></fills><cellXfs><xf numFmtId="0" fontId="0" fillId="0"/><xf numFmtId="0" fontId="1" fillId="2" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="3"/><xf numFmtId="0" fontId="0" fillId="2"/><xf numFmtId="0" fontId="0" fillId="4"/></cellXfs>"#;
+        let theme = r#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="T"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="FF0000"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"#;
+        let body = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>plain</t></is></c><c r="B1" s="1" t="inlineStr"><is><t>Target</t></is></c></row><row r="2"><c r="A2" s="2" t="inlineStr"><is><t>Dec</t></is></c><c r="B2" s="3"/><c r="C2" s="4" t="inlineStr"><is><t>white</t></is></c></row></sheetData>"#;
+        let wb = Wb {
+            sheets: vec![("S", "", body)],
+            styles: Some(styles),
+            extra: vec![("xl/theme/theme1.xml", theme)],
+            ..Wb::default()
+        };
+        let doc = parse(&wb.build()).unwrap();
+        let table = first_table(&doc);
+
+        // A plain cell stays plain: no fill, a default run.
+        assert_eq!(look_at(table, 0, 0), (None, Some(Style::default())));
+        // A solid ARGB fill and a bold coloured font.
+        let (fill, style) = look_at(table, 0, 1);
+        assert_eq!(fill, Some([0xFF, 0xFF, 0x00]));
+        let style = style.unwrap();
+        assert!(style.bold);
+        assert_eq!(style.color, Some([0x00, 0x20, 0x60]));
+        // A theme fill with a tint lightens the file's own accent1 (red here),
+        // and an indexed font colour reads the legacy palette.
+        let (fill, style) = look_at(table, 1, 0);
+        let [r, g, b] = fill.unwrap();
+        assert_eq!(r, 0xFF);
+        assert!(g > 0xC0 && b > 0xC0 && g == b, "{fill:02X?}");
+        let style = style.unwrap();
+        assert!(style.italic && style.underline);
+        assert_eq!(style.color, Some([0xFF, 0x00, 0x00]));
+        // An empty cell keeps its fill: a coloured band with no values.
+        assert_eq!(look_at(table, 1, 1).0, Some([0xFF, 0xFF, 0x00]));
+        // A white fill is the sheet itself.
+        assert_eq!(look_at(table, 1, 2).0, None);
     }
 
     #[test]

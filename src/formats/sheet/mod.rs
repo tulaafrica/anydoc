@@ -5,6 +5,7 @@
 
 mod charts;
 mod controls;
+mod look;
 mod numfmt;
 mod xls;
 mod xlsb;
