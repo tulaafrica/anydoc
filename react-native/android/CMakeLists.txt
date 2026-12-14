@@ -26,3 +26,10 @@ set_target_properties(anydoc_core PROPERTIES
   IMPORTED_LOCATION ${CMAKE_SOURCE_DIR}/libs/${ANDROID_ABI}/libanydoc_mobile.a
 )
 target_link_libraries(${PACKAGE_NAME} anydoc_core log)
+
+# 16 KB memory pages (Android 15+ devices; Google Play requires it for apps targeting
+# Android 15). The LOAD segments must be 16 KB-aligned or the library cannot be mapped
+# on such a phone - Play Console flagged libRNAnydoc.so as the app's only 4 KB library
+# (0.1.1 build 9). Alignment is fixed at this final link, so the prebuilt static Rust
+# core needs no rebuild. A 16 KB-aligned library still loads on 4 KB devices.
+target_link_options(${PACKAGE_NAME} PRIVATE "-Wl,-z,max-page-size=16384")

@@ -25,4 +25,10 @@ export interface NativeConvertOutput {
 export interface DocumentConverter
   extends HybridObject<{ ios: 'c++'; android: 'c++' }> {
   convert(document: ArrayBuffer): Promise<NativeConvertOutput>
+  /**
+   * `convert`, with the file's extension ("csv", ".csv") as a hint for the
+   * formats that carry no content signature (CSV). Signatures in the bytes
+   * always win over it.
+   */
+  convertAs(document: ArrayBuffer, extension: string): Promise<NativeConvertOutput>
 }

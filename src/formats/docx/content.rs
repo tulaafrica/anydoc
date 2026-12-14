@@ -933,18 +933,11 @@ pub(super) fn parse_table(tbl: &Element, ctx: &Ctx) -> Result<Vec<Block>, Conver
     // stays absent; the default w:sz is 4 eighths (a hairline), per Word.
     if let Some(tbl_borders) = tbl.find(ns::W, "tblPr").and_then(|p| p.find(ns::W, "tblBorders")) {
         let edge = |name: &str| -> Option<crate::model::BorderEdge> {
-            let e = tbl_borders.find(ns::W, name)?;
-            let style = e.attr(ns::W, "val")?;
-            if style == "none" || style == "nil" {
-                return None;
-            }
-            Some(crate::model::BorderEdge {
-                width_eighths: e.attr(ns::W, "sz").and_then(|v| v.parse().ok()).unwrap_or(4),
-                color: e
-                    .attr(ns::W, "color")
-                    .filter(|c| *c != "auto")
-                    .and_then(crate::model::parse_hex_color),
-            })
+            tbl_borders
+                .find(ns::W, name)
+                .and_then(crate::formats::docx::styles::border_edge)
+                .filter(|e| e.width_eighths > 0)
+                .map(|e| crate::model::BorderEdge { space_pt: 0, ..e })
         };
         let borders = crate::model::TableBorders {
             top: edge("top"),

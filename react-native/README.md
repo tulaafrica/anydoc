@@ -3,7 +3,7 @@
 Any office document → structured, styled JSON — converted **on the device,
 in Rust, off the JS thread**.
 
-`.docx` `.doc` `.pptx` `.ppt` `.xlsx` `.odt` `.ods` `.odp` `.rtf` `.epub`
+`.docx` `.doc` `.pptx` `.ppt` `.xlsx` `.csv` `.odt` `.ods` `.odp` `.rtf` `.epub`
 in; **DocumentIR** out: paragraphs, headings, lists, tables (borders,
 column widths, cell shading), images, fonts, sizes, colors, highlights and
 document comments, ready to render with your own components. Built on the
@@ -38,6 +38,22 @@ numbers are from a Release build on an iPhone 16 Pro. The JS converter
 this replaced took **6.9 seconds** for the thesis on the same A05s; over a
 30-document corpus the Rust core was ~29× faster overall, with text output
 hash-identical on every Word-produced document.
+
+### On an ultra-low-end phone
+
+The Neon Smarta 2 (armv7-only, 2 GB RAM, 480×854) stands for the cheapest
+Android phones still sold. Measured the same way, in a Release build:
+
+| Document | Size | Neon Smarta 2 |
+|---|---|---|
+| Slide deck, 8 slides (.pptx) — the deck above | 200 kB | 137 ms |
+| 4-sheet sales report, 3 charts, coloured cells (.xlsx) | 64 kB | 164 ms |
+| 10,600-cell audit workbook (.xlsx) | 166 kB | 609 ms |
+| 318 × 67 sheet (.xlsx) | 92 kB | 893 ms |
+| 17 MB evaluation report, embedded photos (.docx) | 17 MB | 2.2 s |
+
+In the Tula viewer, these sheets are on screen 1.0–1.2 s after the file is
+opened; the report's first page in 0.5 s.
 
 ## Size
 
@@ -100,7 +116,9 @@ is too large for the npm tarball, so it ships as GitHub Release assets:
 ```ts
 import { convertDocumentToIr } from 'react-native-anydoc'
 
-const result = await convertDocumentToIr(bytes /* ArrayBuffer | Uint8Array */)
+const result = await convertDocumentToIr(bytes /* ArrayBuffer | Uint8Array */, {
+  fileName: 'report.xlsx', // optional; only needed for CSV, see below
+})
 
 if (result.status === 'ok') {
   render(result.ir)                    // DocumentIR: pages -> blocks -> runs
@@ -131,6 +149,11 @@ async function convert(bytes: Uint8Array) {
   }
 }
 ```
+
+Formats are detected from the bytes, never from the name: a misnamed file
+converts as what it really is. CSV is the exception — plain text carries
+no signature — so a CSV converts when `fileName` (or just `'csv'`) names
+it, and is otherwise `unsupported-format`.
 
 PDF is refused by design (`unsupported-format`): the platform's own viewer
 renders PDFs better than any re-conversion.

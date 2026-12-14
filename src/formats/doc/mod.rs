@@ -73,6 +73,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let text = extract_text(&word_doc, &pieces, total_cp, encoding);
 
     let data = read_ole_stream(&mut ole, "Data").unwrap_or_default();
+    let floating = floating_pictures(&word_doc, &table, &text);
     let chpx_runs = parse_fkps(&word_doc, &table, 0xFA, FkpKind::Chpx, &data);
     let papx_runs = parse_fkps(&word_doc, &table, 0x102, FkpKind::Papx, &data);
     let stylesheet = stsh::parse(&word_doc, &table);
@@ -112,6 +113,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         note_refs,
         counters: std::cell::RefCell::new(Counters::default()),
         data,
+        floating,
         assets: std::cell::RefCell::new(AssetSink::new()),
     };
     let blocks = assembler.build_blocks(0, main_end)?;
@@ -605,7 +607,137 @@ struct Assembler {
     counters: std::cell::RefCell<Counters>,
     /// The Data stream, for `sprmCPicLocation` picture payloads.
     data: Vec<u8>,
+    /// Floating pictures by anchor character index (the 0x08 drawn-object
+    /// character), decoded from the BStore.
+    floating: HashMap<usize, FloatingPicture>,
     assets: std::cell::RefCell<AssetSink>,
+}
+
+/// A floating (anchored) picture's payload, resolved up front.
+struct FloatingPicture {
+    /// BStore entry index: shapes sharing a picture share one asset.
+    bse: usize,
+    media_type: &'static str,
+    extension: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// Floating pictures of the main document, keyed by the character index of
+/// their 0x08 anchor: PlcfSpaMom (anchor CP -> shape id), the OfficeArt
+/// drawing in the table stream (shape id -> `pib`, a 1-based BStore index),
+/// and the BStore entry, whose blip lives in the WordDocument stream at
+/// `foDelay` when it is not embedded. Text boxes, lines and other shapes
+/// without a picture are skipped; anything malformed degrades to "no
+/// picture", never to an error.
+fn floating_pictures(
+    word_doc: &[u8],
+    table: &[u8],
+    text: &TextStream,
+) -> HashMap<usize, FloatingPicture> {
+    use crate::shared::officeart::{decode_blip, fbse_blip, record_at};
+    let mut out = HashMap::new();
+    let cap = limits::MAX_ENTRY_BYTES as usize;
+
+    // FibRgFcLcb97: fcPlcSpaMom is pair 40 (0x1DA), fcDggInfo pair 50 (0x22A).
+    let pair = |off: usize| {
+        let fc = get_u32(word_doc, off).unwrap_or(0) as usize;
+        let lcb = get_u32(word_doc, off + 4).unwrap_or(0) as usize;
+        table.get(fc..fc.saturating_add(lcb))
+    };
+    let (Some(plc), Some(dgg)) = (pair(0x1DA), pair(0x22A)) else { return out };
+    const SPA: usize = 26;
+    if plc.len() < 4 + 4 + SPA || dgg.is_empty() {
+        return out;
+    }
+    let n = (plc.len() - 4) / (4 + SPA);
+
+    // The drawing group: the BStore's FBSE records, in order.
+    let Some((_, 0xF000, dgg_body)) = record_at(dgg, 0) else { return out };
+    let mut bses: Vec<&[u8]> = Vec::new();
+    let mut pos = 0;
+    while let Some((_, rec_type, body)) = record_at(dgg_body, pos) {
+        pos += 8 + body.len();
+        if rec_type == 0xF001 {
+            let mut p = 0;
+            while let Some((_, t, fbse)) = record_at(body, p) {
+                p += 8 + fbse.len();
+                if t == 0xF007 {
+                    bses.push(fbse);
+                }
+            }
+        }
+    }
+    if bses.is_empty() {
+        return out;
+    }
+
+    // The drawings that follow: (dgglbl byte, OfficeArtDgContainer)*. Walk
+    // every shape container for its spid and pib.
+    let mut pib_of: HashMap<u32, usize> = HashMap::new();
+    let mut stack: Vec<&[u8]> = Vec::new();
+    let mut pos = 8 + dgg_body.len();
+    while pos + 1 < dgg.len() {
+        let Some((_, rec_type, body)) = record_at(dgg, pos + 1) else { break };
+        pos += 1 + 8 + body.len();
+        if rec_type == 0xF002 {
+            stack.push(body);
+        }
+    }
+    let mut visited = 0u32;
+    while let Some(container) = stack.pop() {
+        let mut p = 0;
+        let (mut spid, mut pib) = (None, None);
+        while let Some((ver_inst, rec_type, body)) = record_at(container, p) {
+            p += 8 + body.len();
+            visited += 1;
+            if visited > 100_000 {
+                return out;
+            }
+            match rec_type {
+                0xF00A => spid = get_u32(body, 0),
+                0xF00B => {
+                    let count = (ver_inst >> 4) as usize;
+                    for i in 0..count.min(body.len() / 6) {
+                        let id = get_u16(body, i * 6).unwrap_or(0) & 0x3FFF;
+                        if id == 0x0104 {
+                            pib = get_u32(body, i * 6 + 2);
+                        }
+                    }
+                }
+                _ if ver_inst & 0xF == 0xF => stack.push(body),
+                _ => {}
+            }
+        }
+        if let (Some(spid), Some(pib)) = (spid, pib)
+            && pib > 0
+        {
+            pib_of.insert(spid, pib as usize - 1);
+        }
+    }
+
+    for i in 0..n {
+        let Some(cp) = get_u32(plc, i * 4) else { continue };
+        let Some(spid) = get_u32(plc, 4 * (n + 1) + i * SPA) else { continue };
+        let Some(&bse) = pib_of.get(&spid) else { continue };
+        let Some(fbse) = bses.get(bse) else { continue };
+        // Embedded in the FBSE, or in the delay stream at foDelay.
+        let blip = fbse_blip(fbse, cap).or_else(|| {
+            let fo_delay = get_u32(fbse, 28)? as usize;
+            let (ver_inst, rec_type, body) = record_at(word_doc, fo_delay)?;
+            decode_blip(ver_inst, rec_type, body, cap)
+        });
+        let Some(blip) = blip else { continue };
+        out.insert(
+            text.index_of_cp(cp as usize),
+            FloatingPicture {
+                bse,
+                media_type: blip.media_type,
+                extension: blip.extension,
+                bytes: blip.bytes.into_owned(),
+            },
+        );
+    }
+    out
 }
 
 /// A paragraph's resolved properties: the style chain's contribution merged
@@ -796,7 +928,23 @@ impl Assembler {
                         para.push_inline(image);
                     }
                 }
-                '\u{2}' | '\u{5}' | '\u{8}' | '\u{1f}' => {}
+                // Drawn-object anchor: a floating picture, if the shape
+                // anchored here has one.
+                '\u{8}' => {
+                    if let Some(pic) = self.floating.get(&i) {
+                        let part = format!("bstore/{}.{}", pic.bse, pic.extension);
+                        let id = self.assets.borrow_mut().add(
+                            pic.media_type.to_string(),
+                            part,
+                            &pic.bytes,
+                        )?;
+                        para.push_inline(Inline::Image {
+                            alt: String::new(),
+                            source: ImageSource::Asset(id),
+                        });
+                    }
+                }
+                '\u{2}' | '\u{5}' | '\u{1f}' => {}
                 c if c.is_control() => {}
                 c => {
                     let style = self.char_style(fc, i);
