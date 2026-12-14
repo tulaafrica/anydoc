@@ -240,6 +240,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_doc_floating_picture_reaches_the_ir() {
+        // A Word 97 picture laid out "in front of text": anchored by a 0x08
+        // character, its JPEG in the BStore delay stream. It used to vanish.
+        let bytes = include_bytes!("../../tests/fixtures/doc/floating-picture.doc");
+        let (json, blob) = convert(bytes);
+        assert!(json.contains("{\"type\":\"image\",\"assetRef\":\"image0.jpg\""), "{json}");
+        assert!(
+            blob.windows(3).any(|w| w == [0xFF, 0xD8, 0xFF]),
+            "the JPEG bytes ship in the blob"
+        );
+    }
+
+    #[test]
     fn table_cells_keep_lists_and_paragraph_rules() {
         use anydoc::model::{
             Block, BorderEdge, Cell, CellSlot, Document, Inline, List, ListItem, MarkerKind,
