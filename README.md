@@ -6,7 +6,7 @@
 Any office document → structured, styled JSON — converted **on the device,
 in Rust, off the JS thread**.
 
-`.docx` `.doc` `.pptx` `.ppt` `.xlsx` `.odt` `.ods` `.odp` `.rtf` `.epub`
+`.docx` `.doc` `.pptx` `.ppt` `.xlsx` `.csv` `.odt` `.ods` `.odp` `.rtf` `.epub`
 in; **DocumentIR** out: paragraphs, headings, lists, tables, images, fonts,
 colors, review comments, and typed chart data, ready to render with your
 own React Native components. No server, no WebView.
@@ -39,8 +39,26 @@ Real documents, real phones, measured end-to-end inside a running app:
 | 9-sheet workbook (.xlsx) | 49 kB | ~30 ms | 7 ms |
 
 The JS converter this replaced took **6.9 seconds** for the thesis on the
-same phone. Full table and methodology in the
-[package README](react-native/README.md#performance).
+same phone.
+
+### On an ultra-low-end phone
+
+The Neon Smarta 2 (armv7-only, 2 GB RAM, 480×854) stands for the cheapest
+Android phones still sold. Measured the same way, in a Release build:
+
+| Document | Size | Neon Smarta 2 |
+|---|---|---|
+| Slide deck, 8 slides (.pptx) — the deck above | 200 kB | 137 ms |
+| 4-sheet sales report, 3 charts, coloured cells (.xlsx) | 64 kB | 164 ms |
+| 10,600-cell audit workbook (.xlsx) | 166 kB | 609 ms |
+| 318 × 67 sheet (.xlsx) | 92 kB | 893 ms |
+| 17 MB evaluation report, embedded photos (.docx) | 17 MB | 2.2 s |
+
+In the Tula viewer, these sheets are on screen 1.0–1.2 s after the file is
+opened; the report's first page in 0.5 s.
+
+Full table and methodology in the
+[package README](react-native/README.md#on-an-ultra-low-end-phone).
 
 ## What's in this repo
 
