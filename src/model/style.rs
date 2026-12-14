@@ -199,6 +199,18 @@ pub struct ParaProps {
     pub spacing_after: Option<u32>,
     /// `w:spacing w:line` with `lineRule="auto"`: 240ths of a single line.
     pub line_240ths: Option<u32>,
+    /// `w:pBdr` edges. A rule under a heading, a box around a note: Word's
+    /// "horizontal line" is a bottom border on an (often empty) paragraph.
+    /// This field is `w:pBdr/w:top`.
+    pub border_top: Option<crate::model::BorderEdge>,
+    /// `w:pBdr/w:bottom`.
+    pub border_bottom: Option<crate::model::BorderEdge>,
+    /// `w:pBdr/w:left` (`w:start`).
+    pub border_left: Option<crate::model::BorderEdge>,
+    /// `w:pBdr/w:right` (`w:end`).
+    pub border_right: Option<crate::model::BorderEdge>,
+    /// `w:shd w:fill` on the paragraph, when not `auto`.
+    pub shading: Option<[u8; 3]>,
 }
 
 impl ParaProps {

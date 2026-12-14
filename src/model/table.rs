@@ -42,6 +42,9 @@ pub struct BorderEdge {
     pub width_eighths: u16,
     /// Absent means "auto" - the reader's default ink.
     pub color: Option<[u8; 3]>,
+    /// TULA FORK: `w:space`, points between the edge and the text it bounds
+    /// (paragraph borders; tables leave it 0).
+    pub space_pt: u16,
 }
 
 /// What a table is for.

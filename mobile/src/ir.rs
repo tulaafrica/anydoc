@@ -417,25 +417,33 @@ impl<'a> Emitter<'a> {
                             out.push(',');
                         }
                         first_cell = false;
+                        // A cell that holds more than plain paragraphs (a
+                        // list, a nested table, an image, a ruled or shaded
+                        // paragraph...) also carries its full block list.
+                        // `paragraphs` stays the text-only view every
+                        // renderer understands - list items included, so a
+                        // renderer that predates `blocks` loses formatting,
+                        // never words.
+                        let blocks_json = if cell_is_rich(&cell.blocks) {
+                            let saved = self.comment_state();
+                            let mut json = String::from(",\"blocks\":[");
+                            let mut first_block = true;
+                            for b in &cell.blocks {
+                                self.write_block(b, &mut json, &mut first_block);
+                            }
+                            json.push(']');
+                            self.restore_comment_state(saved);
+                            Some(json)
+                        } else {
+                            None
+                        };
                         out.push_str("{\"paragraphs\":[");
                         let mut first_para = true;
-                        for b in &cell.blocks {
-                            let inlines: &[Inline] = match b {
-                                Block::Paragraph(i) => i,
-                                Block::Heading { content, .. } => content,
-                                _ => continue,
-                            };
-                            let runs = self.runs_only(inlines);
-                            if runs.is_empty() {
-                                continue;
-                            }
-                            if !first_para {
-                                out.push(',');
-                            }
-                            first_para = false;
-                            write_runs(&runs, out);
-                        }
+                        self.write_cell_paragraphs(&cell.blocks, out, &mut first_para);
                         out.push(']');
+                        if let Some(json) = blocks_json {
+                            out.push_str(&json);
+                        }
                         if let Some(t) = cell.width_twips {
                             out.push_str(&format!(",\"width\":{}", twips_to_px(t)));
                         }
@@ -468,14 +476,7 @@ impl<'a> Emitter<'a> {
                     // rn-docx-ir's shape: px width (eighths of a point ->
                     // px, min 1 so a hairline still draws), colour with
                     // #000000 standing in for auto.
-                    let edge_px = |e: &anydoc::model::BorderEdge| {
-                        let px = ((e.width_eighths as f64) / 8.0 * 96.0 / 72.0).round().max(1.0);
-                        let color = e
-                            .color
-                            .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
-                            .unwrap_or_else(|| "#000000".to_string());
-                        format!("{{\"width\":{px},\"color\":\"{color}\"}}")
-                    };
+                    let edge_px = border_json;
                     let mut group = String::new();
                     for (key, e) in [
                         ("top", borders.top),
@@ -514,8 +515,12 @@ impl<'a> Emitter<'a> {
                 out.push_str("}]}");
             }
             Block::Rule => {
+                // A thematic break: an empty paragraph with a bottom border,
+                // exactly how Word itself draws its "horizontal line".
                 sep(out, first);
-                out.push_str("{\"type\":\"paragraph\",\"runs\":[]}");
+                out.push_str(
+                    "{\"type\":\"paragraph\",\"runs\":[],\"borders\":{\"bottom\":{\"width\":1,\"color\":\"#A6A6A6\"}}}",
+                );
             }
             Block::Math(tex) => {
                 // A displayed formula: its LaTeX source as a centered italic
@@ -540,6 +545,93 @@ impl<'a> Emitter<'a> {
                 write_chart(chart, out);
             }
         }
+    }
+
+    fn comment_state(&self) -> (Vec<String>, std::collections::HashSet<String>, Vec<String>) {
+        (self.open_comments.clone(), self.had_range.clone(), self.pending_comment_ids.clone())
+    }
+
+    fn restore_comment_state(
+        &mut self,
+        (open, had, pending): (Vec<String>, std::collections::HashSet<String>, Vec<String>),
+    ) {
+        self.open_comments = open;
+        self.had_range = had;
+        self.pending_comment_ids = pending;
+    }
+
+    /// A cell's text as `paragraphs` (one run list per paragraph): headings
+    /// and paragraphs as themselves, list items with their marker, nested
+    /// tables row by row. Images have no place in a run list.
+    fn write_cell_paragraphs(&mut self, blocks: &[Block], out: &mut String, first: &mut bool) {
+        for b in blocks {
+            match b {
+                Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+                    self.write_cell_paragraph(inlines, None, out, first);
+                }
+                Block::List(list) => self.write_cell_list(list, 0, out, first),
+                Block::Table(t) => {
+                    for row in &t.grid {
+                        for slot in row {
+                            if let CellSlot::Origin(c) = slot {
+                                self.write_cell_paragraphs(&c.blocks, out, first);
+                            }
+                        }
+                    }
+                }
+                Block::BlockQuote(inner) => self.write_cell_paragraphs(inner, out, first),
+                _ => {}
+            }
+        }
+    }
+
+    fn write_cell_list(
+        &mut self,
+        list: &anydoc::model::List,
+        level: usize,
+        out: &mut String,
+        first: &mut bool,
+    ) {
+        let ordered = list.marker != anydoc::model::MarkerKind::Bullet;
+        let mut n = 0usize;
+        for item in &list.items {
+            for block in &item.blocks {
+                match block {
+                    Block::List(nested) => self.write_cell_list(nested, level + 1, out, first),
+                    Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+                        n += 1;
+                        let marker =
+                            if ordered { format!("{n}. ") } else { "\u{2022} ".to_string() };
+                        let indent = "    ".repeat(level);
+                        self.write_cell_paragraph(
+                            inlines,
+                            Some(format!("{indent}{marker}")),
+                            out,
+                            first,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn write_cell_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        prefix: Option<String>,
+        out: &mut String,
+        first: &mut bool,
+    ) {
+        let mut runs = self.runs_only(inlines);
+        if runs.is_empty() {
+            return;
+        }
+        if let Some(p) = prefix {
+            runs[0].text.insert_str(0, &p);
+        }
+        sep(out, first);
+        write_runs(&runs, out);
     }
 
     fn write_segment_block(
@@ -714,6 +806,73 @@ fn write_layout(props: &ParaProps, out: &mut String) {
     if !group.is_empty() {
         out.push_str(&format!(",\"spacing\":{{{group}}}"));
     }
+
+    group = String::new();
+    for (key, edge) in [
+        ("top", props.border_top),
+        ("bottom", props.border_bottom),
+        ("left", props.border_left),
+        ("right", props.border_right),
+    ] {
+        // A zero-width edge is an explicit "none" that only mattered for
+        // inheritance; it draws nothing.
+        let Some(e) = edge.filter(|e| e.width_eighths > 0) else { continue };
+        if !group.is_empty() {
+            group.push(',');
+        }
+        group.push_str(&format!("\"{key}\":{}", border_json(&e)));
+    }
+    if !group.is_empty() {
+        out.push_str(&format!(",\"borders\":{{{group}}}"));
+    }
+    if let Some([r, g, b]) = props.shading {
+        out.push_str(&format!(",\"background\":\"#{r:02X}{g:02X}{b:02X}\""));
+    }
+}
+
+/// One border edge as IR JSON: px width (eighths of a point -> px, min 1 so
+/// a hairline still draws), colour with #000000 standing in for auto, and
+/// the text gap in px when the source gives one.
+fn border_json(e: &anydoc::model::BorderEdge) -> String {
+    let px = ((e.width_eighths as f64) / 8.0 * 96.0 / 72.0).round().max(1.0);
+    let color = e
+        .color
+        .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+        .unwrap_or_else(|| "#000000".to_string());
+    let space = ((e.space_pt as f64) * 96.0 / 72.0).round() as u32;
+    if space > 0 {
+        format!("{{\"width\":{px},\"color\":\"{color}\",\"space\":{space}}}")
+    } else {
+        format!("{{\"width\":{px},\"color\":\"{color}\"}}")
+    }
+}
+
+/// Does a table cell need its full block list - is there anything in it a
+/// plain run list per paragraph would lose? Plain paragraphs, even aligned
+/// or spaced ones, stay plain: spreadsheets and data tables are thousands
+/// of such cells, and doubling them would cost every big document.
+fn cell_is_rich(blocks: &[Block]) -> bool {
+    let paragraphs =
+        blocks.iter().filter(|b| matches!(b, Block::Paragraph(_) | Block::Heading { .. })).count();
+    blocks.iter().any(|b| match b {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            inlines.iter().any(|i| match i {
+                Inline::Image { .. } => true,
+                Inline::ParaPres(p) => {
+                    p.shading.is_some()
+                        || [p.border_top, p.border_bottom, p.border_left, p.border_right]
+                            .iter()
+                            .any(|e| e.is_some_and(|e| e.width_eighths > 0))
+                        // A long cell - a CV column, a form's body - reads
+                        // as a page: keep its spacing and alignment too.
+                        || paragraphs >= 6
+                }
+                _ => false,
+            })
+        }
+        Block::Rule | Block::Chart(_) | Block::Math(_) | Block::CodeBlock { .. } => true,
+        Block::List(_) | Block::Table(_) | Block::BlockQuote(_) => true,
+    })
 }
 
 // ----------------------------------------------------------------- slides ----

@@ -240,6 +240,60 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_keep_lists_and_paragraph_rules() {
+        use anydoc::model::{
+            Block, BorderEdge, Cell, CellSlot, Document, Inline, List, ListItem, MarkerKind,
+            ParaProps, Table,
+        };
+        let rule = BorderEdge { width_eighths: 4, color: Some([0xC8, 0xCC, 0xD2]), space_pt: 5 };
+        let ruled = Block::Paragraph(vec![
+            Inline::ParaPres(Box::new(ParaProps {
+                border_bottom: Some(rule),
+                ..Default::default()
+            })),
+            Inline::plain("EXPERIENCE"),
+        ]);
+        let list = Block::List(List {
+            marker: MarkerKind::Bullet,
+            start: 1,
+            items: vec![ListItem {
+                blocks: vec![Block::Paragraph(vec![Inline::plain("Led audits")])],
+                ..Default::default()
+            }],
+        });
+        let cell = Cell { blocks: vec![ruled.clone(), list], ..Cell::spanning(Vec::new(), 1, 1) };
+        let plain = Cell {
+            blocks: vec![Block::Paragraph(vec![Inline::plain("2016")])],
+            ..Cell::spanning(Vec::new(), 1, 1)
+        };
+        let table = Table {
+            grid: vec![vec![CellSlot::Origin(plain), CellSlot::Origin(cell)]],
+            ..Default::default()
+        };
+        let doc = Document {
+            blocks: vec![Block::Table(table), ruled, Block::Rule],
+            ..Default::default()
+        };
+        let json = crate::ir::document_to_ir(&doc, "docx").json;
+        // The list item's words reach the text-only view too...
+        assert!(
+            json.contains(
+                "\"paragraphs\":[[{\"text\":\"EXPERIENCE\"}],[{\"text\":\"• Led audits\"}]]"
+            ),
+            "{json}"
+        );
+        // ...and the rich cell carries real blocks; the plain one does not.
+        assert!(json.contains(",\"blocks\":[{\"type\":\"paragraph\",\"runs\":[{\"text\":\"EXPERIENCE\"}],\"borders\":{\"bottom\":{\"width\":1,\"color\":\"#C8CCD2\",\"space\":7}}},{\"type\":\"list\""), "{json}");
+        // The page's own list plus the rich cell's: the plain cell has none.
+        assert_eq!(json.matches("\"blocks\"").count(), 2, "{json}");
+        // A thematic break draws as a ruled empty paragraph.
+        assert!(
+            json.contains("{\"type\":\"paragraph\",\"runs\":[],\"borders\":{\"bottom\":"),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn slide_pages_carry_their_fixed_layout() {
         use anydoc::model::{
             Block, Document, Fill, Frame, Geometry, Inline, Rgba, ShapeContent, SlideAlign,

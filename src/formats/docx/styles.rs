@@ -321,7 +321,33 @@ pub fn merge_para(base: ParaProps, child: ParaProps) -> ParaProps {
         spacing_before: child.spacing_before.or(base.spacing_before),
         spacing_after: child.spacing_after.or(base.spacing_after),
         line_240ths: child.line_240ths.or(base.line_240ths),
+        border_top: child.border_top.or(base.border_top),
+        border_bottom: child.border_bottom.or(base.border_bottom),
+        border_left: child.border_left.or(base.border_left),
+        border_right: child.border_right.or(base.border_right),
+        shading: child.shading.or(base.shading),
     }
+}
+
+/// TULA FORK: one `w:top`/`w:bottom`/... border element. `None` when the
+/// element states no style; an explicit `none`/`nil` is a ZERO-width edge so
+/// that it still overrides an inherited border (consumers draw nothing for
+/// it). The default `w:sz` is 4 eighths - Word's hairline.
+pub fn border_edge(e: &Element) -> Option<crate::model::BorderEdge> {
+    let style = e.attr(ns::W, "val")?;
+    let none = style == "none" || style == "nil";
+    Some(crate::model::BorderEdge {
+        width_eighths: if none {
+            0
+        } else {
+            e.attr(ns::W, "sz").and_then(|v| v.parse().ok()).unwrap_or(4).max(1)
+        },
+        color: e
+            .attr(ns::W, "color")
+            .filter(|c| *c != "auto")
+            .and_then(crate::model::parse_hex_color),
+        space_pt: e.attr(ns::W, "space").and_then(|v| v.parse().ok()).unwrap_or(0).min(31),
+    })
 }
 
 /// TULA FORK: the paragraph presentation a `w:pPr` element specifies
@@ -351,6 +377,21 @@ pub fn ppr_props(ppr: &Element) -> ParaProps {
         if spacing.attr(ns::W, "lineRule").is_none_or(|r| r == "auto") {
             props.line_240ths = read("line");
         }
+    }
+    if let Some(pbdr) = ppr.find(ns::W, "pBdr") {
+        let edge =
+            |names: &[&str]| names.iter().find_map(|n| pbdr.find(ns::W, n)).and_then(border_edge);
+        props.border_top = edge(&["top"]);
+        props.border_bottom = edge(&["bottom"]);
+        props.border_left = edge(&["left", "start"]);
+        props.border_right = edge(&["right", "end"]);
+    }
+    if let Some(shd) = ppr.find(ns::W, "shd") {
+        // `clear` with a fill is the plain background; `auto`/absent is none.
+        props.shading = shd
+            .attr(ns::W, "fill")
+            .filter(|f| *f != "auto")
+            .and_then(crate::model::parse_hex_color);
     }
     props
 }
@@ -433,6 +474,28 @@ mod tests {
     // parse_xml returns a synthetic root wrapping the document element.
     fn parse(doc: &str) -> Element {
         parse_xml(doc.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn paragraph_borders_and_shading_parse_and_explicit_none_overrides() {
+        let root = parse(
+            r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:pBdr><w:bottom w:val="single" w:color="C8CCD2" w:sz="12" w:space="5"/>
+                <w:top w:val="none"/></w:pBdr><w:shd w:val="clear" w:fill="F2F2F2"/></w:pPr>"#,
+        );
+        let props = ppr_props(root.find(ns::W, "pPr").unwrap());
+        let bottom = props.border_bottom.unwrap();
+        assert_eq!(
+            (bottom.width_eighths, bottom.color, bottom.space_pt),
+            (12, Some([0xC8, 0xCC, 0xD2]), 5)
+        );
+        // An explicit none is a zero-width edge: it still beats an inherited
+        // border when merged over a style that has one.
+        assert_eq!(props.border_top.unwrap().width_eighths, 0);
+        assert_eq!(props.shading, Some([0xF2, 0xF2, 0xF2]));
+        let style = ParaProps { border_top: bottom.into(), ..ParaProps::default() };
+        assert_eq!(merge_para(style, props).border_top.unwrap().width_eighths, 0);
+        assert_eq!(merge_para(style, ParaProps::default()).border_top, Some(bottom));
     }
 
     #[test]
