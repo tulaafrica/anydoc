@@ -2,7 +2,7 @@
   "name": "anydoc-bench",
   "private": true,
   "dependencies": {
-    "mammoth": "^1.8.0",
+    "mammoth": "^1.12.3",
     "turndown": "^7.2.0",
     "turndown-plugin-gfm": "^1.0.2"
   }
